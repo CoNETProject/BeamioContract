@@ -1,5 +1,5 @@
 /**
- * UI88-95 executable upgrade pack — VDR CL settle without 32×staked principalReserve.
+ * UI88-97B executable upgrade pack — VDR CL settle without 32×staked principalReserve.
  *
  * Tx order (mandatory):
  *   Tx1  Deploy NEW ValidatorDepositRedeemRewardLib
@@ -8,69 +8,44 @@
  *   Tx3  proxy.upgradeToAndCall(NEW_IMPL, 0x)
  *
  * Default = dry-run (no eth_sendTransaction). Broadcast requires BOTH:
- *   ENABLE_MAINNET_BROADCAST=1
+ *   ENABLE_MAINNET_BROADCAST=1 (or ENABLE_BROADCAST=1)
  *   CONFIRM_VDR_UPGRADE=YES
+ *
+ * Auth: mandatory admins(deployer) — fail-closed; SKIP_ADMIN_PRECHECK removed.
+ * Gas: fee-rate + ceiling precheck via MAX_FEE_GWEI / MAX_PRIORITY_FEE_GWEI / GAS_CAP_WEI.
  *
  * Usage (dry-run / precheck only — default):
  *   npm run compile
  *   npx hardhat run scripts/upgradeValidatorDepositRedeemClNoPrincipalReserveConet.ts --network conet
- *
- * Usage (broadcast — HOLD until Codex/user authorize; not this Eng seat alone):
- *   ENABLE_MAINNET_BROADCAST=1 CONFIRM_VDR_UPGRADE=YES \
- *     npx hardhat run scripts/upgradeValidatorDepositRedeemClNoPrincipalReserveConet.ts --network conet
- *
- * Env:
- *   VDR_PROXY — default 0xc71e246DD78B37C2fABc905D340932F28F503433
- *   VDR_EXPECTED_IMPL — default live 0x8Cc833… (precheck abort if EIP-1967 ≠)
- *   VDR_FORBIDDEN_REWARD_LIB — default 0x22fBeEb… (abort if linked)
- *   GAS_LIMIT_TX1 / GAS_LIMIT_TX2 / GAS_LIMIT_TX3 — optional caps
- *   MAX_FEE_GWEI / MAX_PRIORITY_FEE_GWEI — optional fee caps (wei computed)
  */
 import fs from 'fs'
 import path from 'path'
 import { network as networkModule } from 'hardhat'
+import {
+	EIP170_MAX,
+	EIP1967_IMPL_SLOT,
+	EXPECTED_CHAIN_ID,
+	LIVE_LIBS_KEEP,
+	VDR_FORBIDDEN_REWARD_LIB,
+	VDR_LIVE_IMPL_DEFAULT,
+	VDR_PROXY_DEFAULT,
+	mergeTxOverrides,
+	optUint,
+	planGasFees,
+	requireProxyAdmin,
+	upgradeBroadcastEnabled,
+} from './vdrClNoPrincipalReserveShared.js'
 
-const CHAIN_ID = 224422n
-const PROXY =
-	process.env.VDR_PROXY?.trim() || '0xc71e246DD78B37C2fABc905D340932F28F503433'
+const PROXY = process.env.VDR_PROXY?.trim() || VDR_PROXY_DEFAULT
 const EXPECTED_LIVE_IMPL =
-	process.env.VDR_EXPECTED_IMPL?.trim() ||
-	'0x8Cc833854AA38009716F69c23706e3fb63F21A95'
+	process.env.VDR_EXPECTED_IMPL?.trim() || VDR_LIVE_IMPL_DEFAULT
 const FORBIDDEN_REWARD_LIB =
-	process.env.VDR_FORBIDDEN_REWARD_LIB?.trim() ||
-	'0x22fBeEb15976fb18ce0c1c8aA971bbF6C17560d5'
-const EIP1967_IMPL_SLOT =
-	'0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc'
-const EIP170_MAX = 24576
-
-/** Live CoNET libraries (UI88-93 dual-RPC / Blockscout) — RewardLib replaced in Tx1. */
-const LIVE_LIBS_KEEP = {
-	ValidatorDepositRedeemAllocLib: '0xB94bcB09BB536aFF22553ef565BA1a4a72Fb2ADB',
-	ValidatorDepositRedeemBundleLib: '0x8E7e69b20E7ab8f9A674CCC6b6EEA669C2FEdC68',
-	ValidatorDepositRedeemDepositLib: '0x58c3220792216C9713389091118c7962B5192198',
-	ValidatorDepositRedeemExitLib: '0x2E07F8b0a99136F2D8497eBDC774ED66E719CAC0',
-	ValidatorDepositRedeemReleaseLib: '0x1cB79435B5c8D118AA3d22C04833aef9E7a400d1',
-	ValidatorDepositRedeemStatsLib: '0x4f86C913efe79686D029374B2E782bf0a4fa3676',
-	ValidatorDepositRedeemTransferLib: '0xc3E1A0F07124cc2f3dBb892165835051B2d85FbE',
-} as const
+	process.env.VDR_FORBIDDEN_REWARD_LIB?.trim() || VDR_FORBIDDEN_REWARD_LIB
 
 const LIVE_IMPL_SHA256 =
 	'754c1ec742e55c1b2c0720b11e75d2f8b0a38a56d855e0ab7a59a5ae5b62ffba'
 const LIVE_REWARD_LIB_SHA256 =
 	'3c648b9bc2ef2849419ef556708a0ac821a7979187564f72bc5c1eacae5d7108'
-
-function broadcastEnabled(): boolean {
-	return (
-		process.env.ENABLE_MAINNET_BROADCAST === '1' &&
-		process.env.CONFIRM_VDR_UPGRADE === 'YES'
-	)
-}
-
-function optUint(name: string): bigint | undefined {
-	const v = process.env[name]?.trim()
-	if (!v) return undefined
-	return BigInt(v)
-}
 
 async function codeSha256Hex(
 	ethers: Awaited<ReturnType<typeof networkModule.connect>>['ethers'],
@@ -90,16 +65,16 @@ async function main() {
 	const { ethers } = await networkModule.connect()
 	const [deployer] = await ethers.getSigners()
 	const net = await ethers.provider.getNetwork()
-	const doBroadcast = broadcastEnabled()
+	const doBroadcast = upgradeBroadcastEnabled()
 
-	console.log('=== ENG-UI88-95 VDR CL no-principalReserve upgrade pack ===')
+	console.log('=== ENG-UI88-97B VDR CL no-principalReserve upgrade pack ===')
 	console.log('mode', doBroadcast ? 'BROADCAST' : 'DRY_RUN (default)')
 	console.log('deployer', deployer.address)
 	console.log('proxy', PROXY)
 	console.log('chainId', net.chainId.toString())
 
-	if (net.chainId !== CHAIN_ID) {
-		throw new Error(`Abort: chainId ${net.chainId} ≠ ${CHAIN_ID}`)
+	if (net.chainId !== EXPECTED_CHAIN_ID) {
+		throw new Error(`Abort: chainId ${net.chainId} ≠ ${EXPECTED_CHAIN_ID}`)
 	}
 
 	const nonce = await ethers.provider.getTransactionCount(deployer.address, 'pending')
@@ -136,46 +111,45 @@ async function main() {
 		if (!c || c === '0x') throw new Error(`Abort: live lib ${name} ${addr} has no code`)
 	}
 
-	const adminAbi = [
-		'function owner() view returns (address)',
-		'function upgradeToAndCall(address,bytes)',
-	] as const
-	const proxyAsOwnable = await ethers.getContractAt(
-		['function owner() view returns (address)'],
-		PROXY,
-	)
-	let owner: string | null = null
-	try {
-		owner = await proxyAsOwnable.owner!()
-		console.log('proxy.owner', owner)
-	} catch {
-		console.log('proxy.owner', '(unreadable — UUPS _authorizeUpgrade may use different admin)')
-	}
-	if (owner && owner.toLowerCase() !== deployer.address.toLowerCase()) {
-		console.warn(
-			`WARN: deployer ${deployer.address} ≠ owner ${owner} — upgrade may revert unless deployer is authorized`,
-		)
-		if (doBroadcast) {
-			throw new Error('Abort broadcast: deployer is not proxy owner')
-		}
-	}
+	await requireProxyAdmin(ethers, PROXY, deployer.address)
 
-	// --- Tx1: NEW RewardLib (compile artifact only in dry-run) ---
+	const feeData = await ethers.provider.getFeeData()
+	const gasPlan = planGasFees(feeData)
+
 	const RewardLibFactory = await ethers.getContractFactory('ValidatorDepositRedeemRewardLib')
 	const rewardLibBytecode = RewardLibFactory.bytecode
 	if (!rewardLibBytecode || rewardLibBytecode === '0x') {
 		throw new Error('Abort: empty RewardLib bytecode — run npm run compile first')
 	}
-	const rewardLibRuntimeEstimate = Math.floor((rewardLibBytecode.length - 2) / 2)
-	console.log('Tx1 RewardLib creationBytecodeApprox', rewardLibRuntimeEstimate)
-	if (rewardLibRuntimeEstimate >= EIP170_MAX) {
-		throw new Error(`Abort: RewardLib creation blob suspiciously ≥ EIP-170 (${EIP170_MAX})`)
+	const rewardLibCreationSize = Math.floor((rewardLibBytecode.length - 2) / 2)
+	console.log('Tx1 RewardLib creationBytecodeApprox', rewardLibCreationSize)
+
+	try {
+		const est1 = await ethers.provider.estimateGas({
+			from: deployer.address,
+			data: rewardLibBytecode,
+		})
+		console.log('Tx1 estimateGas', est1.toString())
+		if (gasPlan.ceilingWei != null) {
+			const worstFee = gasPlan.observedFeeWei ?? gasPlan.ceilingWei
+			const estCost = est1 * worstFee
+			console.log('Tx1 estimatedFeeCeilingCostWei', estCost.toString())
+		}
+	} catch (e: any) {
+		if (doBroadcast) {
+			throw new Error(
+				`Abort: Tx1 estimateGas failed under broadcast gate (${e?.shortMessage || e?.message || e})`,
+			)
+		}
+		console.warn('Tx1 estimateGas failed (dry-run non-fatal):', e?.shortMessage || e?.message || e)
 	}
 
 	let newRewardLib = ''
 	if (doBroadcast) {
 		const gas1 = optUint('GAS_LIMIT_TX1')
-		const tx1 = await RewardLibFactory.deploy(gas1 ? { gasLimit: gas1 } : {})
+		const tx1 = await RewardLibFactory.deploy(
+			mergeTxOverrides(gasPlan, gas1 != null ? { gasLimit: gas1 } : undefined),
+		)
 		await tx1.waitForDeployment()
 		newRewardLib = await tx1.getAddress()
 		console.log('Tx1 NEW RewardLib', newRewardLib)
@@ -188,20 +162,8 @@ async function main() {
 		throw new Error('Abort: NEW RewardLib address equals FORBIDDEN old RewardLib')
 	}
 
-	const libraries: Record<string, string> = {
-		...LIVE_LIBS_KEEP,
-		ValidatorDepositRedeemRewardLib: doBroadcast ? newRewardLib : FORBIDDEN_REWARD_LIB,
-	}
-	// Dry-run still must refuse linking the forbidden address into a would-be broadcast map.
-	if (doBroadcast && libraries.ValidatorDepositRedeemRewardLib.toLowerCase() === FORBIDDEN_REWARD_LIB.toLowerCase()) {
+	if (doBroadcast && newRewardLib.toLowerCase() === FORBIDDEN_REWARD_LIB.toLowerCase()) {
 		throw new Error('Abort: libraries still point at old RewardLib 0x22fBeEb…')
-	}
-	if (!doBroadcast) {
-		// Replace with placeholder label for receipt clarity; factory link uses compile placeholders.
-		libraries.ValidatorDepositRedeemRewardLib = '0xNEW_REWARD_LIB_DRY_RUN'
-		console.log(
-			'Tx2 DRY_RUN link map: NEW RewardLib placeholder + 7 live libs (old 0x22fBeEb FORBIDDEN)',
-		)
 	}
 
 	const statsLibAddr = LIVE_LIBS_KEEP.ValidatorDepositRedeemStatsLib
@@ -212,10 +174,8 @@ async function main() {
 					ValidatorDepositRedeemRewardLib: newRewardLib,
 				}
 			: {
-					// Hardhat still needs real addresses to resolve link placeholders for deploy()
-					// In dry-run we use old RewardLib ONLY to materialize bytecode for size/precheck,
-					// then explicitly reject that link for broadcast semantics.
 					...LIVE_LIBS_KEEP,
+					// Dry-run only: materialize factory; broadcast path links NEW only.
 					ValidatorDepositRedeemRewardLib: FORBIDDEN_REWARD_LIB,
 				},
 	})
@@ -223,14 +183,14 @@ async function main() {
 	const implCreation = ImplFactory.bytecode
 	const implCreationSize = Math.floor((implCreation.length - 2) / 2)
 	console.log('Tx2 impl creationBytecodeApprox', implCreationSize)
-	if (implCreationSize >= EIP170_MAX * 2) {
-		console.warn('WARN: large creation bytecode (includes ctor); runtime checked after deploy')
-	}
 
 	let newImpl = ''
 	if (doBroadcast) {
 		const gas2 = optUint('GAS_LIMIT_TX2')
-		const impl = await ImplFactory.deploy(statsLibAddr, gas2 ? { gasLimit: gas2 } : {})
+		const impl = await ImplFactory.deploy(
+			statsLibAddr,
+			mergeTxOverrides(gasPlan, gas2 != null ? { gasLimit: gas2 } : undefined),
+		)
 		await impl.waitForDeployment()
 		newImpl = await impl.getAddress()
 		const dig = await codeSha256Hex(ethers, newImpl)
@@ -249,18 +209,17 @@ async function main() {
 		)
 	}
 
-	// --- Tx3 ---
 	if (doBroadcast) {
 		const gas3 = optUint('GAS_LIMIT_TX3')
 		const proxy = await ethers.getContractAt(
-			[...adminAbi],
+			['function upgradeToAndCall(address,bytes)', 'function admins(address) view returns (bool)'],
 			PROXY,
 			deployer,
 		)
 		const upgradeTx = await proxy.upgradeToAndCall!(
 			newImpl,
 			'0x',
-			gas3 ? { gasLimit: gas3 } : {},
+			mergeTxOverrides(gasPlan, gas3 != null ? { gasLimit: gas3 } : undefined),
 		)
 		console.log('Tx3 upgradeToAndCall', upgradeTx.hash)
 		const rc = await upgradeTx.wait()
@@ -298,8 +257,17 @@ async function main() {
 			ValidatorDepositRedeemRewardLib: doBroadcast ? newRewardLib : 'NEW_FROM_TX1',
 		},
 		txOrder: ['Tx1 NEW RewardLib', 'Tx2 NEW impl (NEW RewardLib + 7 live)', 'Tx3 upgradeToAndCall'],
+		auth: { method: 'admins(address)', skipAdminPrecheckAllowed: false },
+		gas: {
+			ceilingWei: gasPlan.ceilingWei?.toString() ?? null,
+			observedFeeWei: gasPlan.observedFeeWei?.toString() ?? null,
+			overridesApplied: Object.fromEntries(
+				Object.entries(gasPlan.overrides).map(([k, v]) => [k, v.toString()]),
+			),
+		},
 		broadcastGate: {
 			ENABLE_MAINNET_BROADCAST: process.env.ENABLE_MAINNET_BROADCAST === '1',
+			ENABLE_BROADCAST: process.env.ENABLE_BROADCAST === '1',
 			CONFIRM_VDR_UPGRADE: process.env.CONFIRM_VDR_UPGRADE === 'YES',
 			armed: doBroadcast,
 		},
@@ -308,13 +276,16 @@ async function main() {
 		notes: [
 			'Default dry-run: no eth_sendTransaction',
 			'NEVER link old RewardLib 0x22fBeEb… on broadcast path',
-			'Candidate compile is workspace solc (see hardhat.config); live reconstruct = 0.8.33/runs0 OPEN',
+			'UI88-97B: debug.revertStrings=strip; admins fail-closed; gas ceiling enforced',
 		],
 	}
+	fs.mkdirSync(path.dirname(outPath), { recursive: true })
 	fs.writeFileSync(outPath, JSON.stringify(receipt, null, 2))
 	console.log('wrote', outPath)
 	if (!doBroadcast) {
-		console.log('HOLD: set ENABLE_MAINNET_BROADCAST=1 CONFIRM_VDR_UPGRADE=YES only after Codex/user authorize')
+		console.log(
+			'HOLD: set ENABLE_MAINNET_BROADCAST=1 CONFIRM_VDR_UPGRADE=YES only after Codex/user authorize',
+		)
 	}
 }
 

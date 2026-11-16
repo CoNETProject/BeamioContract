@@ -5,10 +5,10 @@ import * as dotenv from "dotenv"
 dotenv.config()
 
 /**
- * UI88-97 VDR publish profile:
- * - solc 0.8.33 / optimizer.runs=0 / viaIR — aimed at live VDR baseline
- * - Tip 6f1a887… historically used runs=50 for AA; that is an explicit delta (see docs/)
- * - A.2 remains OPEN until a real 0.8.33 binary produces matching bytecode
+ * UI88-97B VDR publish profile (must match live reconstruct settings):
+ * - solc 0.8.33 / optimizer.runs=0 / viaIR / cancun / bytecodeHash none
+ * - debug.revertStrings=strip (required for EIP-170; absent → ~28327B oversize)
+ * - Tip 6f1a887… historically used runs=50 for AA; publish delta is intentional (see docs/)
  */
 export default defineConfig({
   plugins: [hardhatToolboxMochaEthers],
@@ -18,6 +18,9 @@ export default defineConfig({
   solidity: {
     version: "0.8.33",
     settings: {
+      debug: {
+        revertStrings: "strip",
+      },
       optimizer: {
         enabled: true,
         runs: 0,
