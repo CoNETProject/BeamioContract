@@ -317,6 +317,14 @@ contract ValidatorDepositRedeem is Initializable, UUPSUpgradeable {
         uint256 amount,
         bytes32 indexed eventKey
     );
+
+    /// @notice A guarded row found a different beneficiary and did not consume its event key.
+    event NodeRewardBeneficiaryMismatch(
+        uint256 indexed guardianId,
+        bytes32 indexed eventKey,
+        address expectedBeneficiary,
+        address actualBeneficiary
+    );
     /// @notice The companion reward indexer contract address was configured.
     event RewardIndexerConfigured(address indexed rewardIndexer);
     /// @notice Referrer extension contract configured.
@@ -822,30 +830,39 @@ contract ValidatorDepositRedeem is Initializable, UUPSUpgradeable {
         }
     }
 
-    /**
-     * @notice Pay CL consensus-layer skim (already received by this contract via 0x01 withdrawal credentials)
-     *         to each node's **current** beneficiary EOA. Relayer-only; idempotent per {eventKey}.
-     * @dev CL settle requires only contract balance ≥ this batch's payable amounts (per-item).
-     *      It does **not** withhold a 32×{totalStakedValidatorCount} CNET principal/custody reserve.
-     *      Ownership transfer hot-updates {guardianIdBeneficiary} so rewards automatically follow the buyer.
-     */
+    /// @notice Legacy CL settlement, payable to each node's current beneficiary.
     function settleNodeRewards(
         uint256[] calldata guardianIds,
         uint256[] calldata amounts,
         bytes32[] calldata eventKeys
-    ) external onlyRedeemAdmin nonReentrantNative {
-        uint256 batchPaid = ValidatorDepositRedeemRewardLib.settleNodeRewards(
+    ) external {
+        _settleNodeRewards(false);
+    }
+
+    /// @notice Settle CL rewards only for the beneficiaries bound to the original request.
+    /// @dev A changed beneficiary skips only that row without consuming its reward event key.
+    function settleNodeRewardsGuarded(
+        uint256[] calldata guardianIds,
+        uint256[] calldata amounts,
+        bytes32[] calldata eventKeys,
+        address[] calldata expectedBeneficiaries
+    ) external {
+        _settleNodeRewards(true);
+    }
+
+    // Both typed entries share the same authority and native-transfer lock.
+    // Forward the original ABI arguments so the fit-constrained implementation
+    // needs only one argument-encoding path. The library decodes for the chosen entry.
+    function _settleNodeRewards(bool guarded) private onlyRedeemAdmin nonReentrantNative {
+        totalRewardPaid += ValidatorDepositRedeemRewardLib.settleNodeRewards(
             consumedRewardEventKey,
             clRewardPaid,
             beneficiaryClHourly,
             beneficiaryClPeriod,
             guardianIdBeneficiary,
-            totalStakedValidatorCount,
-            guardianIds,
-            amounts,
-            eventKeys
+            msg.data[4:],
+            guarded
         );
-        totalRewardPaid += batchPaid;
     }
 
     /// @notice EIP-712 digest the beneficiary must sign for {requestFullExit}.
@@ -1491,25 +1508,9 @@ contract ValidatorDepositRedeem is Initializable, UUPSUpgradeable {
         view
         returns (uint256[] memory guardianNodeIds, address[] memory nodeWallets, string[] memory depinNodeIps)
     {
-        uint256[] storage ids = _referrerRewardGuardianIds[referrer];
-        uint256 n = ids.length;
-        guardianNodeIds = new uint256[](n);
-        nodeWallets = new address[](n);
-        depinNodeIps = new string[](n);
-        for (uint256 i = 0; i < n; i++) {
-            uint256 nodeId = ids[i];
-            guardianNodeIds[i] = nodeId;
-            if (address(guardianNodes) == address(0)) {
-                continue;
-            }
-            string memory ip = guardianNodes.id2ip(nodeId);
-            depinNodeIps[i] = ip;
-            address w = guardianNodes.idOwner(nodeId);
-            if (w == address(0) && bytes(ip).length != 0) {
-                w = guardianNodes.ipaddress2owner(ip);
-            }
-            nodeWallets[i] = w;
-        }
+        return ValidatorDepositRedeemRewardLib.getReferrerRewardNodes(
+            _referrerRewardGuardianIds[referrer], address(guardianNodes)
+        );
     }
 
     /// @dev Append Guardian allocation + ownership counters for {beneficiary}.
